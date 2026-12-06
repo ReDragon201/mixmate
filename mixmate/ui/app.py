@@ -8,12 +8,13 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 import queue
 from dataclasses import dataclass, field
 from datetime import datetime
 from math import cos, pi, sin
 from pathlib import Path
-from tkinter import Canvas, Frame, filedialog, messagebox, PanedWindow
+from tkinter import Canvas, Frame, PhotoImage, filedialog, messagebox, PanedWindow
 from typing import Optional
 
 import customtkinter as ctk
@@ -45,7 +46,8 @@ from mixmate.algorithms.explain import (
 )
 from mixmate.algorithms.setlist import SetlistGenerator
 from mixmate.models.track import Track
-from mixmate.samples import is_sample, sample_paths
+from mixmate.library_files import find_missing, match_moved_files
+from mixmate.samples import is_sample, moved_sample_paths, sample_paths
 from mixmate.search import matches_search, normalize_search_text
 from mixmate.storage.database import Database, DatabaseClosed
 from mixmate import __version__
@@ -54,6 +56,7 @@ from mixmate.ui.scaling import logical_px
 from mixmate.ui.dashboard import DashboardPage
 from mixmate.ui.explain_window import ExplainWindow
 from mixmate.ui.library_table import LibraryTable
+from mixmate.ui.song_picker import SongPicker
 
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg"}
@@ -122,6 +125,8 @@ def library_column_widths(available: float) -> tuple[int, int, int]:
     artist = max(LIBRARY_ARTIST_MIN, flexible - title)
     return title, artist, fixed + title + artist
 
+
+MISSING_HINT = "This song's file can't be found. Use Locate Folder… above the list to find it."
 
 # Fixed widths of the Set Builder table columns (TRACK takes the remaining space).
 SETLIST_COLUMNS = {"number": 34, "why": 54, "tempo": 80, "key": 48, "energy": 70, "match": 54}
@@ -243,6 +248,7 @@ class MixMateApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("MixMate — DJ Set Planner")
+        self._set_window_icon()
         self.geometry("1180x760")
         self.minsize(920, 620)
 
@@ -275,6 +281,11 @@ class MixMateApp(ctk.CTk):
         self._apply_appearance(self.current_theme)
         # Every import is saved to the database immediately and Clear Library
         # deletes it, so whatever is stored is exactly what to show.
+        # The packaged app carries the samples inside itself: if it moved since the
+        # samples were saved, point them at this copy's files before anything is shown.
+        moved = moved_sample_paths([track.path for track in self.database.get_all_tracks()])
+        if moved:
+            self.database.relocate_tracks(moved)
         self.refresh_library()
         # A fresh install (or a launch after Clear Library) gets the bundled sample
         # songs so there is something to explore; importing real music removes them.
@@ -400,6 +411,20 @@ class MixMateApp(ctk.CTk):
         progress = getattr(self, "analysis_progress", None)
         return progress is not None and 0 < progress.get() < 1
 
+    def _set_window_icon(self) -> None:
+        """Show the MixMate icon on the window, taskbar (Windows/Linux) and Dock (macOS) instead of Tk's."""
+        assets = Path(__file__).resolve().parent.parent / "assets"
+        try:
+            # Kept on self: Tk shows nothing if the image is garbage-collected.
+            self._icon_image = PhotoImage(file=str(assets / "icon_256.png"))
+            self.iconphoto(True, self._icon_image)
+            if sys.platform.startswith("win"):
+                # The .ico has the simplified small sizes, so the title bar and taskbar stay crisp.
+                # (Calling iconbitmap also stops CustomTkinter putting its own icon there.)
+                self.iconbitmap(str(assets / "icon.ico"))
+        except Exception:
+            pass   # a missing icon must never stop the app from opening
+
     def _build_library_tab(self, tab) -> None:
         """Build the Music Library page.
 
@@ -412,7 +437,8 @@ class MixMateApp(ctk.CTk):
         tab.grid_columnconfigure(1, weight=1)
         tab.grid_rowconfigure(0, weight=0)
         tab.grid_rowconfigure(1, weight=0)
-        tab.grid_rowconfigure(2, weight=1)
+        tab.grid_rowconfigure(2, weight=0)     # missing-files banner (hidden when nothing is missing)
+        tab.grid_rowconfigure(3, weight=1)
 
         toolbar = ctk.CTkFrame(tab, fg_color="#171a1d", corner_radius=12)
         toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
@@ -456,7 +482,8 @@ class MixMateApp(ctk.CTk):
             tab, orient="horizontal", sashwidth=9, sashrelief="flat",
             bg="#111315", opaqueresize=True,   # panes follow the sash live while dragging
         )
-        self.library_split.grid(row=2, column=0, columnspan=2, sticky="nsew")
+        self._build_missing_banner(tab)
+        self.library_split.grid(row=3, column=0, columnspan=2, sticky="nsew")
 
         library_pane = ctk.CTkFrame(self.library_split, fg_color="#111315", corner_radius=0)
         library_pane.grid_rowconfigure(1, weight=1)
@@ -465,8 +492,9 @@ class MixMateApp(ctk.CTk):
 
         self._library_columns = library_column_widths(0)   # replaced once the table has a real width
         # Drawn on a canvas, only the rows on screen, so thousands of songs stay fast.
-        self.library_table = LibraryTable(library_pane, self, on_select=self._on_library_select,
-                                          on_sort=self._sort_library, camelot_colors=CAMELOT_SECTION_COLORS)
+        self.library_table = LibraryTable(library_pane, self, on_select=self._on_library_selection,
+                                          on_sort=self._sort_library, camelot_colors=CAMELOT_SECTION_COLORS,
+                                          on_delete=self.delete_selected)
         self.library_table.frame.grid(row=0, column=0, rowspan=3, sticky="nsew")
 
         detail_pane = ctk.CTkFrame(self.library_split, fg_color="#171a1d", corner_radius=12)
@@ -474,9 +502,11 @@ class MixMateApp(ctk.CTk):
         detail_pane.grid_rowconfigure(5, weight=1)
 
         ctk.CTkLabel(detail_pane, text="TRACK DETAILS", font=(UI_FONT, 10, "bold"), text_color="#738079").pack(anchor="w", padx=16, pady=(16, 8))
-        self.detail_title = ctk.CTkLabel(detail_pane, text="No track selected", font=(UI_FONT, 17, "bold"), text_color="#dfe5e1", wraplength=220)
+        self.detail_title = ctk.CTkLabel(detail_pane, text="No track selected", font=(UI_FONT, 17, "bold"), text_color="#dfe5e1", wraplength=220,
+                                         justify="left", anchor="w")
         self.detail_title.pack(anchor="w", padx=16, pady=(8, 2))
-        self.detail_artist = ctk.CTkLabel(detail_pane, text="Select a song from the library", text_color="#738079", wraplength=220)
+        self.detail_artist = ctk.CTkLabel(detail_pane, text="Select a song from the library", text_color="#738079", wraplength=220,
+                                          justify="left", anchor="w")
         self.detail_artist.pack(anchor="w", padx=16, pady=(0, 14))
         self.detail_info = ctk.CTkLabel(detail_pane, text="", justify="left", text_color="#adb5b2", wraplength=220)
         self.detail_info.pack(anchor="nw", padx=16, pady=4)
@@ -516,7 +546,7 @@ class MixMateApp(ctk.CTk):
         controls.grid(row=0, column=0, sticky="ew", pady=(0, 10))
 
         ctk.CTkLabel(controls, text="START TRACK", font=(UI_FONT, 10, "bold"), text_color="#738079").grid(row=0, column=0, padx=(12, 8), pady=(8, 2), sticky="w")
-        self.start_track = ctk.CTkOptionMenu(controls, values=["Auto select"], width=200, height=32, fg_color="#252b2e", button_color="#20d69b", button_hover_color="#17b983")
+        self.start_track = SongPicker(controls, self.theme_colors, title="Start track", values=["Auto select"], width=200, height=32, fg_color="#252b2e", button_color="#20d69b", button_hover_color="#17b983")
         self.start_track.grid(row=1, column=0, padx=(12, 8), pady=(0, 6), sticky="w")
 
         ctk.CTkLabel(controls, text="SET SIZE", font=(UI_FONT, 10, "bold"), text_color="#738079").grid(row=0, column=1, padx=8, pady=(8, 2), sticky="w")
@@ -660,7 +690,8 @@ class MixMateApp(ctk.CTk):
 
         selectors = ctk.CTkFrame(tab, fg_color="#171a1d", corner_radius=12)
         selectors.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        selectors.grid_columnconfigure((0, 2), weight=1)
+        # Equal side columns, filled by the two song boxes, keep the arrow exactly between them.
+        selectors.grid_columnconfigure((0, 2), weight=1, uniform="track")
 
         ctk.CTkLabel(selectors, text="TRANSITION ANALYZER", font=(UI_FONT, 11, "bold"), text_color="#738079").grid(row=0, column=0, columnspan=3, padx=16, pady=(12, 8), sticky="w")
 
@@ -668,24 +699,25 @@ class MixMateApp(ctk.CTk):
         menu_values = names or ["Import tracks first"]
 
         ctk.CTkLabel(selectors, text="OUTGOING TRACK", font=(UI_FONT, 9, "bold"), text_color="#738079").grid(row=1, column=0, padx=(16, 8), sticky="w")
-        self.outgoing_menu = ctk.CTkOptionMenu(selectors, values=menu_values, width=260, height=40, fg_color="#252b2e",
+        self.outgoing_menu = SongPicker(selectors, self.theme_colors, title="Outgoing track", values=menu_values, width=260, height=40, fg_color="#252b2e",
                                                button_color="#20d69b", button_hover_color="#17b983",
                                                command=self._select_outgoing_track)
-        self.outgoing_menu.grid(row=2, column=0, padx=(16, 8), pady=(4, 14), sticky="w")
+        self.outgoing_menu.grid(row=2, column=0, padx=(16, 8), pady=(4, 14), sticky="ew")
 
-        ctk.CTkLabel(selectors, text="TRANSITION", font=(UI_FONT, 9, "bold"), text_color="#738079").grid(row=1, column=1, pady=(0, 4))
-        ctk.CTkLabel(selectors, text="→", font=(UI_FONT, 26, "bold"), text_color="#20d69b").grid(row=2, column=1, padx=16, pady=(4, 14))
+        ctk.CTkLabel(selectors, text="TRANSITION", font=(UI_FONT, 9, "bold"), text_color="#738079").grid(row=1, column=1, padx=8)
+        ctk.CTkLabel(selectors, text="→", font=(UI_FONT, 26, "bold"), text_color="#20d69b").grid(row=2, column=1, padx=8, pady=(4, 14))
 
         ctk.CTkLabel(selectors, text="INCOMING TRACK", font=(UI_FONT, 9, "bold"), text_color="#738079").grid(row=1, column=2, padx=(8, 16), sticky="w")
-        self.incoming_menu = ctk.CTkOptionMenu(selectors, values=menu_values, width=260, height=40, fg_color="#252b2e",
+        self.incoming_menu = SongPicker(selectors, self.theme_colors, title="Incoming track", values=menu_values, width=260, height=40, fg_color="#252b2e",
                                                button_color="#20d69b", button_hover_color="#17b983",
                                                command=self._select_incoming_track)
-        self.incoming_menu.grid(row=2, column=2, padx=(8, 16), pady=(4, 14), sticky="w")
+        self.incoming_menu.grid(row=2, column=2, padx=(8, 16), pady=(4, 14), sticky="ew")
 
         self.outgoing_card = ctk.CTkFrame(tab, fg_color="#171a1d", corner_radius=12)
         self.outgoing_card.grid(row=1, column=0, sticky="nsew", padx=(0, 5), pady=(0, 8))
         ctk.CTkLabel(self.outgoing_card, text="OUTGOING", font=(UI_FONT, 10, "bold"), text_color="#738079").pack(anchor="w", padx=18, pady=(14, 8))
-        self.outgoing_title = ctk.CTkLabel(self.outgoing_card, text="—", font=(UI_FONT, 18, "bold"), text_color="#dfe5e1", wraplength=300)
+        self.outgoing_title = ctk.CTkLabel(self.outgoing_card, text="—", font=(UI_FONT, 18, "bold"), text_color="#dfe5e1", wraplength=300,
+                                           justify="left", anchor="w")   # long names wrap left-aligned
         self.outgoing_title.pack(anchor="w", padx=18, pady=(4, 8))
         self.outgoing_details = ctk.CTkLabel(self.outgoing_card, text="Select a track", justify="left", anchor="nw", font=(UI_FONT, 11), text_color="#adb5b2", wraplength=300)
         self.outgoing_details.pack(anchor="w", padx=18, pady=(2, 14), fill="x")
@@ -696,7 +728,8 @@ class MixMateApp(ctk.CTk):
         self.incoming_card = ctk.CTkFrame(tab, fg_color="#171a1d", corner_radius=12)
         self.incoming_card.grid(row=1, column=1, sticky="nsew", padx=(5, 0), pady=(0, 8))
         ctk.CTkLabel(self.incoming_card, text="INCOMING", font=(UI_FONT, 10, "bold"), text_color="#738079").pack(anchor="w", padx=18, pady=(14, 8))
-        self.incoming_title = ctk.CTkLabel(self.incoming_card, text="—", font=(UI_FONT, 18, "bold"), text_color="#dfe5e1", wraplength=300)
+        self.incoming_title = ctk.CTkLabel(self.incoming_card, text="—", font=(UI_FONT, 18, "bold"), text_color="#dfe5e1", wraplength=300,
+                                           justify="left", anchor="w")   # long names wrap left-aligned
         self.incoming_title.pack(anchor="w", padx=18, pady=(4, 8))
         self.incoming_details = ctk.CTkLabel(self.incoming_card, text="Select a track", justify="left", anchor="nw", font=(UI_FONT, 11), text_color="#adb5b2", wraplength=300)
         self.incoming_details.pack(anchor="w", padx=18, pady=(2, 14), fill="x")
@@ -752,6 +785,7 @@ class MixMateApp(ctk.CTk):
                 cell.grid(row=row, column=column, padx=6, pady=(2, 10 if row == 4 else 2), sticky="w")
                 cells.append(cell)
             self.glance_cells[name] = tuple(cells)
+        self.transition_summary.bind("<Configure>", lambda event: self.after_idle(self._fit_transition_summary_text), add="+")
         self.transition_summary.grid_columnconfigure(1, weight=3)
         self.transition_summary.grid_columnconfigure(2, weight=2, minsize=240)
         self.transition_summary.grid_rowconfigure(4, weight=1)
@@ -992,7 +1026,7 @@ class MixMateApp(ctk.CTk):
                 class_name = widget.__class__.__name__
                 if class_name == "CTkEntry":
                     updates.update(fg_color=colors["input"], text_color=colors["text"], border_color=colors["border"])
-                elif class_name == "CTkOptionMenu":
+                elif isinstance(widget, ctk.CTkOptionMenu):      # includes the SongPickers
                     updates.update(fg_color=colors["input"], button_color=colors["accent"],
                                    button_hover_color=colors["accent_hover"], text_color=colors["text"])
                 elif class_name == "CTkSegmentedButton":
@@ -1052,6 +1086,12 @@ class MixMateApp(ctk.CTk):
                     self._update_reanalyze_hint()
                 elif action == "samples_removed":
                     self._forget_samples()
+                elif action == "missing_files":
+                    self._on_missing_files(value)
+                elif action == "relocated":
+                    self._on_relocated(value)
+                elif action == "set_ready":
+                    self._on_set_ready(value)
                 elif action == "what_if":
                     self._on_what_if(value)
                 elif action == "structure_ready":
@@ -1126,7 +1166,7 @@ class MixMateApp(ctk.CTk):
         shown_names = [track.display_name for track in filtered]
         if self._set_menu_values(self.start_track, ["Auto select", *shown_names]) and self.start_track.get() not in shown_names:
             self.start_track.set("Auto select")
-        names = [track.display_name for track in all_tracks]
+        names = sorted((track.display_name for track in all_tracks), key=str.lower)
         if all_tracks:
             self._library_count_text = f"{len(filtered)} of {len(all_tracks)} tracks  •  Local library"
         else:
@@ -1152,6 +1192,7 @@ class MixMateApp(ctk.CTk):
                 self._select_outgoing_track(outgoing_name)
                 self._select_incoming_track(incoming_name)
 
+        self._check_missing_files()
         # Imports, deletes, clears and re-analysis all end here, so the dashboard
         # reloads from the database whenever the library may have changed.
         if hasattr(self, "dashboard"):
@@ -1179,6 +1220,45 @@ class MixMateApp(ctk.CTk):
         self.refresh_library()
         self.library_table.body.yview_moveto(0)     # new results start at the top
 
+    def _on_library_selection(self, focus: Optional[Track], selected: list[Track]) -> None:
+        """The library selection changed: show the song's details, or a summary of several songs."""
+        if not selected:
+            self._clear_track_details()
+        elif len(selected) == 1:
+            self._on_library_select(selected[0])
+        else:
+            self.selected_track = focus or selected[-1]       # Play and Analyze use the last clicked song
+            self._show_selection_summary(selected)
+
+    def _refresh_selection_details(self) -> None:
+        """Redraw the details pane for the current selection (e.g. after the missing-files check)."""
+        selected = self.library_table.selected_tracks()
+        if len(selected) > 1:
+            self._show_selection_summary(selected)
+        elif hasattr(self, "selected_track"):
+            self._on_library_select(self.selected_track)
+
+    def _show_selection_summary(self, tracks: list[Track]) -> None:
+        bpms = [track.bpm for track in tracks if track.bpm > 0]
+        missing = sum(track.path in self._missing_paths for track in tracks)
+        lines = [f"Total length: {self.format_duration(sum(track.duration for track in tracks))}"]
+        if bpms:
+            lines.append(f"BPM: {min(bpms):.0f}–{max(bpms):.0f}" if len(set(round(b) for b in bpms)) > 1
+                         else f"BPM: {bpms[0]:.0f}")
+        lines.append(f"Artists: {len({track.artist for track in tracks})}")
+        if missing:
+            lines.append(f"⚠ {missing} with missing file{'s' * (missing != 1)}")
+        self.detail_title.configure(text=f"{len(tracks)} songs selected")
+        self.detail_artist.configure(text="Delete removes them all from the library")
+        self.detail_info.configure(text="\n".join(lines))
+
+    def _clear_track_details(self) -> None:
+        if hasattr(self, "selected_track"):
+            delattr(self, "selected_track")
+        self.detail_title.configure(text="No track selected")
+        self.detail_artist.configure(text="Select a song from the library")
+        self.detail_info.configure(text="")
+
     def _on_library_select(self, track: Track) -> None:
         """A song was clicked in the library table: show its details."""
         self.selected_track = track
@@ -1191,7 +1271,119 @@ class MixMateApp(ctk.CTk):
             f"Energy: {track.energy:.2f}\n"
             f"Duration: {self.format_duration(track.duration)}\n"
             f"Path: {track.path}"
+            + ("\n\n⚠ File not found: it was moved, renamed or deleted." if track.path in self._missing_paths else "")
         ))
+
+    # ----- Songs whose files are missing ----------------------------------------
+
+    def _build_missing_banner(self, tab) -> None:
+        """The bar shown above the song list when some songs' files can't be found."""
+        self._missing_paths: set[str] = set()
+        self._missing_checked: Optional[tuple] = None
+        self._missing_check_running = False
+        self._missing_last_check = 0.0
+        banner = ctk.CTkFrame(tab, fg_color="#3a2224", corner_radius=10)
+        banner.grid_columnconfigure(0, weight=1)
+        self.missing_label = ctk.CTkLabel(banner, text="", text_color="#ffb2b5", anchor="w", justify="left",
+                                          font=(UI_FONT, 12, "bold"))
+        self.missing_label.grid(row=0, column=0, sticky="ew", padx=(14, 8), pady=8)
+        ctk.CTkButton(banner, text="Locate Folder…", width=120, height=30, corner_radius=8, fg_color="#252b2e",
+                      hover_color="#30373a", text_color="#dce2df", command=self.locate_missing_files).grid(
+            row=0, column=1, padx=4, pady=8)
+        ctk.CTkButton(banner, text="Remove Missing", width=120, height=30, corner_radius=8, fg_color="#252b2e",
+                      hover_color="#30373a", text_color="#dce2df", command=self.remove_missing_files).grid(
+            row=0, column=2, padx=(4, 10), pady=8)
+        self.missing_banner = banner
+        # Coming back to the app re-checks (e.g. after plugging a drive back in), at most every 10 s.
+        self.bind("<FocusIn>", lambda event: self._check_missing_files(force=True, min_interval=10.0), add="+")
+
+    def _check_missing_files(self, force: bool = False, min_interval: float = 0.0) -> None:
+        """Look for every song's file on a background thread (only if the songs changed, or ``force``)."""
+        tracks = getattr(self, "_all_tracks", None)
+        if tracks is None or self._missing_check_running or getattr(self, "_closing", False):
+            return
+        paths = tuple(track.path for track in tracks)
+        if not force and paths == self._missing_checked:
+            return
+        if force and time.monotonic() - self._missing_last_check < min_interval:
+            return
+        self._missing_check_running = True
+        self._missing_last_check = time.monotonic()
+
+        def worker() -> None:
+            try:
+                self.ui_queue.put(("missing_files", (paths, find_missing(paths))))
+            finally:
+                self._missing_check_running = False
+
+        self._run_in_background(worker)
+
+    def _on_missing_files(self, value) -> None:
+        """A file check finished: grey out the missing songs and show (or hide) the banner."""
+        paths, missing = value
+        self._missing_checked = paths
+        current = {track.path for track in getattr(self, "_all_tracks", [])}
+        missing = set(missing) & current               # ignore songs removed while it ran
+        changed = missing != self._missing_paths
+        self._missing_paths = missing
+        if missing:
+            count = len(missing)
+            self.missing_label.configure(text=(
+                f"⚠  {count} song{'s' * (count != 1)} can't be found: "
+                f"{'their files were' if count != 1 else 'its file was'} moved, renamed or deleted."))
+            self.missing_banner.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        else:
+            self.missing_banner.grid_remove()
+        if changed:
+            self.library_table.missing = missing
+            self.library_table.redraw()
+            self._refresh_selection_details()                  # update the details note
+
+    def locate_missing_files(self) -> None:
+        """Ask for a folder and look in it (and its subfolders) for the missing songs' files."""
+        if not self._missing_paths:
+            return
+        folder = filedialog.askdirectory(title="Choose the folder your missing songs were moved to")
+        if not folder:
+            return
+        missing = set(self._missing_paths)
+        self.library_status.configure(text=f"Looking for {len(missing)} missing songs in {Path(folder).name}…")
+
+        def worker() -> None:
+            moves = match_moved_files(missing, folder)
+            moved = self.database.relocate_tracks(moves) if moves else 0
+            self.ui_queue.put(("relocated", (moved, len(missing))))
+
+        self._run_in_background(worker)
+
+    def _on_relocated(self, value) -> None:
+        moved, total = value
+        if moved:
+            self.library_status.configure(text=f"Found {moved} of {total} missing songs")
+        else:
+            self.library_status.configure(text="None of the missing songs are in that folder")
+        self.refresh_library()
+        self._check_missing_files(force=True)
+
+    def remove_missing_files(self) -> None:
+        """Remove every song whose file can't be found (after asking)."""
+        missing = sorted(self._missing_paths)
+        if not missing:
+            return
+        count = len(missing)
+        if not messagebox.askyesno(
+                "Remove missing songs",
+                f"Remove {count} song{'s' * (count != 1)} whose file{'s' * (count != 1)} can't be found?\n\n"
+                "This only removes them from MixMate's library; no files are deleted."):
+            return
+        removed = self.database.delete_tracks_by_path(missing)
+        if hasattr(self, "selected_track") and self.selected_track.path in self._missing_paths:
+            delattr(self, "selected_track")
+            self.detail_title.configure(text="No track selected")
+            self.detail_artist.configure(text="Select a song from the library")
+            self.detail_info.configure(text="")
+        self.refresh_library()
+        self.library_status.configure(text=f"Removed {removed} missing song{'s' * (removed != 1)}")
 
     def import_files(self) -> None:
         """Let the user pick audio files and import them."""
@@ -1367,6 +1559,7 @@ class MixMateApp(ctk.CTk):
             self.detail_title.configure(text="No track selected")
             self.detail_artist.configure(text="Select a song from the library")
             self.detail_info.configure(text="")
+        self._cancel_set_generation()      # a set being built may use the samples
         for path in [path for path in self._structures if is_sample(path)]:
             del self._structures[path]
         if any(is_sample(track.path) for track in self.generated_setlist):
@@ -1393,6 +1586,9 @@ class MixMateApp(ctk.CTk):
             return
 
         selected = self.selected_track
+        if selected.path in self._missing_paths:
+            self.library_status.configure(text=MISSING_HINT)
+            return
         generation = self.database.generation
 
         def worker() -> None:
@@ -1491,17 +1687,25 @@ class MixMateApp(ctk.CTk):
         self.reanalyze_hint.configure(text=text)
 
     def delete_selected(self) -> None:
-        """Delete the selected song from the library (and its cached structure), then refresh."""
-        if not hasattr(self, "selected_track"):
+        """Remove the selected song(s) from the library after asking (the audio files are kept)."""
+        tracks = [track for track in self.library_table.selected_tracks() if track.id]
+        if not tracks:
             self.library_status.configure(text="Select a track first")
             return
-        if self.selected_track.id:
-            self.database.delete_track(self.selected_track.id)
-            delattr(self, "selected_track")
-            self.detail_title.configure(text="No track selected")
-            self.detail_artist.configure(text="Select a song from the library")
-            self.detail_info.configure(text="")
-            self.refresh_library()
+        if len(tracks) == 1:
+            question = f"Remove “{tracks[0].display_name}” from your library?"
+        else:
+            question = f"Remove {len(tracks)} songs from your library?"
+        if not messagebox.askyesno("Remove from library", question + "\n\n"
+                                   "Their analysis is removed too. The audio files themselves are not deleted.",
+                                   icon="warning", default="no"):
+            return
+        removed = self.database.delete_tracks([track.id for track in tracks])
+        for track in tracks:
+            self._structures.pop(track.path, None)
+        self._clear_track_details()
+        self.refresh_library()
+        self.library_status.configure(text=f"Removed {removed} song{'s' * (removed != 1)} from the library")
 
     def toggle_playback(self) -> None:
         """Play the selected song with pygame, or stop it if something is already playing."""
@@ -1510,6 +1714,9 @@ class MixMateApp(ctk.CTk):
             return
         if not hasattr(self, "selected_track"):
             self.library_status.configure(text="Select a track first")
+            return
+        if self.selected_track.path in self._missing_paths and not pygame.mixer.music.get_busy():
+            self.library_status.configure(text=MISSING_HINT)
             return
         try:
             if pygame.mixer.music.get_busy():
@@ -1554,35 +1761,67 @@ class MixMateApp(ctk.CTk):
         narrative_curve = self.current_narrative_curve()
         algorithm = self.set_algorithm.get() if hasattr(self, "set_algorithm") else "Greedy Search"
         beam_width = getattr(self, "beam_width", 20)
+        narrative_name = self.narrative_menu.get()
         pool = list(self.library)
+        # A newer request, Clear Library or removing the samples bumps this, so a stale result is dropped.
+        self._set_request = getattr(self, "_set_request", 0) + 1
+        request = self._set_request
+        generator = self.setlist_generator
 
-        # Run both algorithms with identical settings so they can be compared.
-        results = {
-            "Greedy Search": self.setlist_generator.generate(
-                pool, start, length, narrative_curve=narrative_curve,
-                target_duration_seconds=target_duration_seconds),
-            "Beam Search": self.setlist_generator.generate_beam_search(
-                pool, start_track=start, length=length, beam_width=beam_width,
-                narrative_curve=narrative_curve, target_duration_seconds=target_duration_seconds),
-        }
-        sets = {name: limit_to_duration([entry.track for entry in result], target_duration_seconds)
-                for name, result in results.items()}
-        evaluations = {name: evaluate_set(tracks, narrative_curve=narrative_curve,
-                                          target_duration_seconds=target_duration_seconds)
-                       for name, tracks in sets.items()}
-        self.set_context = SetContext(
-            tracks=sets[algorithm], pool=pool, algorithm=algorithm, length=length, beam_width=beam_width,
-            curve=list(narrative_curve), target_seconds=target_duration_seconds,
-            narrative_name=self.narrative_menu.get(), evaluations=evaluations,
-        )
-        self._setlist_target_duration = target_duration_seconds
-        self._setlist_narrative = self.narrative_menu.get()
-        self._setlist_curve = list(narrative_curve)
+        def worker() -> None:
+            """Background part: run both algorithms (slow on big libraries) and send the result back."""
+            # Run both algorithms with identical settings so they can be compared.
+            results = {
+                "Greedy Search": generator.generate(
+                    pool, start, length, narrative_curve=narrative_curve,
+                    target_duration_seconds=target_duration_seconds),
+                "Beam Search": generator.generate_beam_search(
+                    pool, start_track=start, length=length, beam_width=beam_width,
+                    narrative_curve=narrative_curve, target_duration_seconds=target_duration_seconds),
+            }
+            sets = {name: limit_to_duration([entry.track for entry in result], target_duration_seconds)
+                    for name, result in results.items()}
+            evaluations = {name: evaluate_set(tracks, narrative_curve=narrative_curve,
+                                              target_duration_seconds=target_duration_seconds)
+                           for name, tracks in sets.items()}
+            context = SetContext(
+                tracks=sets[algorithm], pool=pool, algorithm=algorithm, length=length, beam_width=beam_width,
+                curve=list(narrative_curve), target_seconds=target_duration_seconds,
+                narrative_name=narrative_name, evaluations=evaluations,
+            )
+            self.ui_queue.put(("set_ready", (request, context)))
+
+        self.generate_button.configure(state="disabled", text="Generating…")
+        self.library_status.configure(text=f"Building your set from {len(pool)} songs…")
+        self._run_in_background(worker)
+
+    def _on_set_ready(self, value) -> None:
+        """A generated set arrived from the background worker: show it (unless it is out of date)."""
+        request, context = value
+        if request != getattr(self, "_set_request", 0):
+            return
+        self._set_generating_done()
+        self.set_context = context
+        self._setlist_target_duration = context.target_seconds
+        self._setlist_narrative = context.narrative_name
+        self._setlist_curve = list(context.curve)
         self._render_setlist()
+        self.library_status.configure(text=f"Set ready  •  {len(context.tracks)} songs")
         if getattr(self, "explain_window", None) is not None and self.explain_window.winfo_exists():
             self.explain_window.whatif_results.clear()
             self.explain_window.last_impact = None
             self.explain_window.refresh()
+
+    def _cancel_set_generation(self) -> None:
+        """Forget a set still being generated (its songs may no longer be in the library)."""
+        if hasattr(self, "_set_request"):
+            self._set_request += 1
+        self._set_generating_done()
+
+    def _set_generating_done(self) -> None:
+        if hasattr(self, "generate_button"):
+            has_set = bool(getattr(self, "generated_setlist", []))
+            self.generate_button.configure(state="normal", text="↻ Regenerate Set" if has_set else "◆ Generate Set")
 
     def _render_setlist(self) -> None:
         """Draw the current set in the Set Builder table.
@@ -2597,15 +2836,7 @@ class MixMateApp(ctk.CTk):
                 self.incoming_title.configure(wraplength=card_width)
                 self.incoming_details.configure(wraplength=card_width)
 
-            if hasattr(self, "transition_summary") and self.transition_summary.winfo_exists():
-                # Text area = panel minus the wheel column (and paddings).
-                text_width = int(logical_px(self, self.transition_summary.winfo_width() - self.camelot_wheel.winfo_width())) - 56
-                match_width = max(160, text_width - 140)
-                recommendation_width = max(200, text_width)
-                self.key_match_label.configure(wraplength=match_width)
-                self.bpm_match_label.configure(wraplength=match_width)
-                self.energy_match_label.configure(wraplength=match_width)
-                self.transition_recommendation.configure(wraplength=recommendation_width)
+            self._fit_transition_summary_text()
 
             if hasattr(self, "camelot_wheel") and self.camelot_wheel.winfo_exists():
                 self.draw_camelot_wheel()
@@ -2639,6 +2870,32 @@ class MixMateApp(ctk.CTk):
         self._detail_wrap_width = width
         for label in (self.detail_title, self.detail_artist, self.detail_info):
             label.configure(wraplength=width)
+
+    def _fit_transition_summary_text(self, event=None) -> None:
+        """Wrap the compatibility text so it always fits beside the Camelot wheel.
+
+        The widths come only from the panel's width, never from where the columns
+        currently sit: those move whenever the text re-wraps, which would make the
+        layout chase itself. The wheel gets 40% of the space right of the score (at
+        least its minimum), the match lines the rest; their wrap width keeps the
+        columns' combined requested width within the panel, so nothing is cut off.
+        """
+        summary = getattr(self, "transition_summary", None)
+        if summary is None or not summary.winfo_exists() or summary.winfo_width() <= 1:
+            return
+        panel = logical_px(self, summary.winfo_width())
+        score_column = 140                                   # score label 110 + its padding
+        wheel_minimum = logical_px(self, self.camelot_wheel.winfo_reqwidth()) + 20
+        wheel_column = max(wheel_minimum, (panel - score_column) * 0.4)
+        match_width = int(max(140, panel - score_column - wheel_column - 16))
+        recommendation_width = int(max(200, panel - wheel_column - 40))
+        widths = (match_width, recommendation_width)
+        if widths == getattr(self, "_summary_wrap_widths", None):
+            return
+        self._summary_wrap_widths = widths
+        for label in (self.key_match_label, self.bpm_match_label, self.energy_match_label):
+            label.configure(wraplength=match_width)
+        self.transition_recommendation.configure(wraplength=recommendation_width)
 
     def _fit_transition_card_text(self, card, title_label, details_label) -> None:
         """Wrap a song card's title and details to the card's current width."""
@@ -2681,6 +2938,7 @@ class MixMateApp(ctk.CTk):
         if not confirmed:
             return
 
+        self._cancel_set_generation()
         self.database.clear_library()
         self.library = []
         self.generated_setlist = []

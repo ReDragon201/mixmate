@@ -7,7 +7,8 @@ keystroke and theme change. This table draws only the rows currently on screen
 does not grow with the size of the library.
 
 Rows have a fixed height; a title too long for its column is shortened with "…"
-(the full title is in the Track Details pane).
+(the full title is in the Track Details pane). Songs whose files are missing are
+greyed out with a ⚠ before the title.
 """
 from __future__ import annotations
 
@@ -34,7 +35,15 @@ TABLE_INSET = 4            # space between the canvas edge and the rows
 class LibraryTable:
     """A sortable, scrollable song table that only draws the rows on screen.
 
-    ``on_select(track)`` runs when a row is clicked (or chosen with the arrow keys);
+    Several songs can be selected, like in a file manager:
+    - click: select one song
+    - Cmd-click (Ctrl-click on Windows/Linux): add or remove one song
+    - Shift-click: select the range from the last clicked song
+    - ↑/↓ move, Shift-↑/↓ extend, Cmd-A / Ctrl-A select every song shown
+
+    ``on_select(focus, selected)`` runs whenever the selection changes: ``focus`` is the
+    song last clicked (or None), ``selected`` every selected song in table order.
+    ``on_delete()`` runs when Delete or Backspace is pressed in the table.
     ``on_sort(column_key)`` runs when a column heading is clicked.
     """
 
@@ -42,16 +51,21 @@ class LibraryTable:
     HEADINGS = {"title": "TITLE", "artist": "ARTIST", "bpm": "BPM", "key": "KEY",
                 "camelot": "CAMELOT", "energy": "ENERGY", "duration": "DURATION"}
 
-    def __init__(self, parent, app: "MixMateApp", on_select: Callable[[Track], None],
-                 on_sort: Callable[[str], None], camelot_colors: dict[int, str]) -> None:
+    def __init__(self, parent, app: "MixMateApp", on_select: Callable[[Optional[Track], list[Track]], None],
+                 on_sort: Callable[[str], None], camelot_colors: dict[int, str],
+                 on_delete: Optional[Callable[[], None]] = None) -> None:
         self.app = app
         self.camelot_colors = camelot_colors
         self.on_select = on_select
         self.on_sort = on_sort
+        self.on_delete = on_delete
         self.tracks: list[Track] = []
         self.widths: dict[str, int] = {}
         self.table_width = 0
-        self.selected_id: Optional[int] = None
+        self.selected_id: Optional[int] = None       # the focus song: last clicked, its details are shown
+        self.selected_ids: set[int] = set()          # every selected song
+        self.anchor_id: Optional[int] = None         # where a Shift-click range starts
+        self.missing: set[str] = set()     # paths of songs whose files can't be found (drawn greyed out)
         self.empty_message = ""
         self.sort_key = "artist"
         self.sort_reverse = False
@@ -76,9 +90,19 @@ class LibraryTable:
                             yscrollincrement=max(1, self._px(ROW_HEIGHT) // 2), xscrollincrement=16)
         self.header.configure(xscrollincrement=16)
         self.body.bind("<Configure>", self._on_resize, add="+")
-        self.body.bind("<Button-1>", self._on_click)
+        # Cmd on macOS, Ctrl elsewhere (on macOS Ctrl-click means right-click).
+        toggle = "Command" if sys.platform == "darwin" else "Control"
+        self.body.bind("<Button-1>", lambda event: self._on_click(event, "select"))
+        self.body.bind(f"<{toggle}-Button-1>", lambda event: self._on_click(event, "toggle"))
+        self.body.bind("<Shift-Button-1>", lambda event: self._on_click(event, "range"))
         self.body.bind("<Up>", lambda event: self._move_selection(-1))
         self.body.bind("<Down>", lambda event: self._move_selection(1))
+        self.body.bind("<Shift-Up>", lambda event: self._move_selection(-1, extend=True))
+        self.body.bind("<Shift-Down>", lambda event: self._move_selection(1, extend=True))
+        for key in ("a", "A"):
+            self.body.bind(f"<{toggle}-{key}>", lambda event: self.select_all())
+        for key in ("<Delete>", "<BackSpace>"):
+            self.body.bind(key, lambda event: (self.on_delete() if self.on_delete else None, "break")[1])
         for widget in (self.body, self.header):
             widget.bind("<MouseWheel>", self._on_wheel)
             widget.bind("<Shift-MouseWheel>", self._on_shift_wheel)
@@ -98,19 +122,50 @@ class LibraryTable:
         self.table_width = table_width
         self.empty_message = empty_message
         self.sort_key, self.sort_reverse = sort_key, sort_reverse
-        if self.selected_id is not None and all(track.id != self.selected_id for track in self.tracks):
+        shown = {track.id for track in self.tracks}
+        self.selected_ids &= shown                  # songs filtered out or deleted are deselected
+        if self.selected_id not in shown:
             self.selected_id = None
+        if self.anchor_id not in shown:
+            self.anchor_id = None
         self._update_scrollregion()
         self.redraw()
 
     def select(self, track_id: Optional[int], scroll_into_view: bool = False) -> Optional[Track]:
-        """Highlight the song with ``track_id`` (None clears the highlight); returns that song."""
-        self.selected_id = track_id
-        index = next((i for i, track in enumerate(self.tracks) if track.id == track_id), None)
+        """Select only the song with ``track_id`` (None clears the selection); returns that song."""
+        index = self._index_of(track_id)
+        self.selected_id = self.anchor_id = track_id if index is not None else None
+        self.selected_ids = {track_id} if index is not None else set()
         if index is not None and scroll_into_view:
             self._scroll_to_row(index)
         self.redraw()
         return self.tracks[index] if index is not None else None
+
+    def select_all(self) -> str:
+        """Select every song currently shown."""
+        if self.tracks:
+            self.selected_ids = {track.id for track in self.tracks}
+            if self.selected_id is None:
+                self.selected_id = self.anchor_id = self.tracks[0].id
+            self.redraw()
+            self._notify()
+        return "break"
+
+    def selected_tracks(self) -> list[Track]:
+        """Every selected song, in table order."""
+        return [track for track in self.tracks if track.id in self.selected_ids]
+
+    def focus_track(self) -> Optional[Track]:
+        index = self._index_of(self.selected_id)
+        return self.tracks[index] if index is not None else None
+
+    def _index_of(self, track_id: Optional[int]) -> Optional[int]:
+        if track_id is None:
+            return None
+        return next((i for i, track in enumerate(self.tracks) if track.id == track_id), None)
+
+    def _notify(self) -> None:
+        self.on_select(self.focus_track(), self.selected_tracks())
 
     def redraw(self) -> None:
         """Redraw the heading and the visible rows now (used after theme and data changes)."""
@@ -243,7 +298,7 @@ class LibraryTable:
         for index in self._visible_rows():
             track = self.tracks[index]
             top = index * row_height
-            if track.id is not None and track.id == self.selected_id:
+            if track.id is not None and track.id in self.selected_ids:
                 fill = colors["selected"]
             else:
                 fill = colors["row"] if index % 2 == 0 else colors["row_alt"]
@@ -251,6 +306,9 @@ class LibraryTable:
                                        fill=fill, outline="", tags=("row",))
             middle = top + row_height / 2
             values = self._cell_values(track)
+            missing = track.path in self.missing
+            if missing:
+                values["title"] = "⚠ " + values["title"]
             for key, x, width in columns:
                 inner = width - 2 * self._px(CELL_PAD)
                 bold = key == "camelot"
@@ -264,6 +322,8 @@ class LibraryTable:
                         color = colors["muted"]
                 else:
                     color = colors["muted"]
+                if missing:
+                    color = colors["muted"]          # the file is gone: grey out the whole row
                 left_aligned = key in ("title", "artist")
                 self.body.create_text(x + self._px(CELL_PAD) if left_aligned else x + width / 2, middle,
                                       text=text, anchor="w" if left_aligned else "center", fill=color,
@@ -319,20 +379,47 @@ class LibraryTable:
         if index * row < top or (index + 1) * row > top + height:
             self.body.yview_moveto(max(0.0, (index * row - height / 2 + row / 2) / total))
 
-    def _on_click(self, event) -> None:
+    def _on_click(self, event, mode: str) -> str:
+        """A row was clicked: ``mode`` is "select" (only it), "toggle" (add/remove it) or "range"."""
         self.body.focus_set()
         index = int(self.body.canvasy(event.y) // self._px(ROW_HEIGHT))
-        if 0 <= index < len(self.tracks):
-            track = self.tracks[index]
+        if not 0 <= index < len(self.tracks):
+            return "break"
+        track = self.tracks[index]
+        if mode == "toggle":
+            if track.id in self.selected_ids:
+                self.selected_ids.discard(track.id)
+                if self.selected_id == track.id:     # focus moves to another selected song, if any
+                    remaining = self.selected_tracks()
+                    self.selected_id = remaining[-1].id if remaining else None
+            else:
+                self.selected_ids.add(track.id)
+                self.selected_id = track.id
+            self.anchor_id = track.id
+            self.redraw()
+        elif mode == "range" and self._index_of(self.anchor_id) is not None:
+            self._select_range(self._index_of(self.anchor_id), index)
+        else:
             self.select(track.id)
-            self.on_select(track)
+        self._notify()
+        return "break"
 
-    def _move_selection(self, step: int) -> str:
+    def _select_range(self, start: int, end: int) -> None:
+        """Select rows ``start``..``end`` (either order); the anchor stays, focus goes to ``end``."""
+        low, high = sorted((start, end))
+        self.selected_ids = {track.id for track in self.tracks[low:high + 1]}
+        self.selected_id = self.tracks[end].id
+        self.redraw()
+
+    def _move_selection(self, step: int, extend: bool = False) -> str:
         if not self.tracks:
             return "break"
-        index = next((i for i, track in enumerate(self.tracks) if track.id == self.selected_id), None)
+        index = self._index_of(self.selected_id)
         index = 0 if index is None else max(0, min(len(self.tracks) - 1, index + step))
-        track = self.select(self.tracks[index].id, scroll_into_view=True)
-        if track is not None:
-            self.on_select(track)
+        if extend and self._index_of(self.anchor_id) is not None:
+            self._select_range(self._index_of(self.anchor_id), index)
+            self._scroll_to_row(index)
+        else:
+            self.select(self.tracks[index].id, scroll_into_view=True)
+        self._notify()
         return "break"

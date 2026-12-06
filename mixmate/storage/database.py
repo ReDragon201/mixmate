@@ -201,6 +201,18 @@ class Database:
                 self.connection.execute("DELETE FROM track_structure WHERE path = ?", (row["path"],))
             self.connection.commit()
 
+    def delete_tracks(self, track_ids: list[int]) -> int:
+        """Delete several songs (and their cached structures) at once. Returns how many were deleted."""
+        with self._lock:
+            deleted = 0
+            for track_id in track_ids:
+                row = self.connection.execute("SELECT path FROM tracks WHERE id = ?", (track_id,)).fetchone()
+                deleted += self.connection.execute("DELETE FROM tracks WHERE id = ?", (track_id,)).rowcount
+                if row:
+                    self.connection.execute("DELETE FROM track_structure WHERE path = ?", (row["path"],))
+            self.connection.commit()
+            return deleted
+
     def delete_tracks_by_path(self, paths: list[str]) -> int:
         """Delete every saved song whose file is in ``paths`` (and its cached structure).
 
@@ -214,6 +226,28 @@ class Database:
                 self.connection.execute("DELETE FROM track_structure WHERE path = ?", (path,))
             self.connection.commit()
             return deleted
+
+    def relocate_tracks(self, moves: dict[str, str]) -> int:
+        """Point songs at their files' new locations (``moves`` maps old path -> new path).
+
+        Keeps each song's analysis and cached structure. A move is skipped if the new
+        file is already a separate song in the library. Returns how many songs moved.
+        """
+        def normalize(path: str) -> str:
+            return str(Path(path).expanduser().resolve(strict=False))
+
+        with self._lock:
+            moved = 0
+            for old, new in moves.items():
+                old, new = normalize(old), normalize(new)
+                if self.connection.execute("SELECT 1 FROM tracks WHERE path = ?", (new,)).fetchone():
+                    continue
+                moved += self.connection.execute("UPDATE tracks SET path = ? WHERE path = ?", (new, old)).rowcount
+                # Any cached structure already filed under the new path is stale; the moved song's replaces it.
+                self.connection.execute("DELETE FROM track_structure WHERE path = ?", (new,))
+                self.connection.execute("UPDATE track_structure SET path = ? WHERE path = ?", (new, old))
+            self.connection.commit()
+            return moved
 
     def clear_library(self) -> None:
         """Permanently remove every saved track (the app then reloads the sample songs)."""

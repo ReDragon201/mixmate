@@ -1,3 +1,5 @@
+<img src="mixmate/assets/icon.png" alt="MixMate icon" width="128">
+
 # MixMate
 
 MixMate is a desktop app for planning DJ sets. It analyses your music for tempo, key and energy. It then builds sets that move smoothly in key and tempo, explains why it chose each song, and plans the transition between any two songs.
@@ -19,7 +21,16 @@ It runs on **Windows**, **macOS** and **Linux**.
 
 Five original sample songs load on first launch so you can try everything right away. They are removed as soon as you import your own music, and come back if you clear your library.
 
-## Installing
+## Download
+
+Get the latest version from the [**Releases page**](https://github.com/ReDragon201/mixmate/releases/latest). You don't need Python.
+
+- **Mac (Apple silicon, M1 or newer):** download the `.dmg`, open it, and drag **MixMate** onto **Applications**. MixMate isn't signed with a paid Apple developer account, so the first time macOS says it can't check the app. Click **Done**, open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only need to do this once.
+- **Windows 10 / 11:** download the `.zip`, unzip it, and run **MixMate.exe** inside the **MixMate** folder. If Windows shows "Windows protected your PC", click **More info → Run anyway**. Keep MixMate.exe inside its folder.
+
+On Intel Macs and Linux, run MixMate from source (below).
+
+## Running from source
 
 You need **Python 3.10 or newer**.
 
@@ -67,7 +78,7 @@ MP3, WAV, FLAC and OGG work out of the box. To analyse M4A or AAC files, [FFmpeg
 
 Without FFmpeg those songs still import with their tags, but they show as not analysed.
 
-Song preview supports MP3, WAV and OGG.
+Song preview supports MP3, WAV and OGG. These notes apply to the downloadable app too.
 
 ## Where your library is stored
 
@@ -90,6 +101,24 @@ python -m pytest
 
 The tests run on Windows, macOS and Linux through GitHub Actions on every push (see `.github/workflows/tests.yml`).
 
+### Building the downloadable app
+
+```bash
+pip install -r requirements.txt pyinstaller
+python packaging/build.py
+```
+
+This builds the app for the computer you run it on: a `.dmg` on a Mac, a `.zip` on Windows. The result goes in `dist/release/`. The built app runs its own self-test (it analyses a sample song) before it is packaged, so a broken build stops there.
+
+To publish a release for both systems, set `__version__` in `mixmate/__init__.py`, commit, and push a matching tag:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+GitHub Actions (`.github/workflows/release.yml`) then builds the Mac and Windows apps and publishes them on the Releases page. You can also run that workflow by hand from the **Actions** tab. That builds both without publishing, and you can download the results from the run.
+
 Project layout:
 
 - `mixmate/models`: the data (what a song is)
@@ -98,7 +127,9 @@ Project layout:
 - `mixmate/algorithms`: set generation, scoring, transitions and explanations, independent of the UI
 - `mixmate/ui`: the CustomTkinter interface
 - `mixmate/system.py`: per-OS settings (data folder, font)
+- `mixmate/assets/`: the app icon and the script that draws it (`python mixmate/assets/generate_icon.py`)
 - `samples/`: the bundled sample songs and the script that generated them
+- `packaging/`: the build recipe for the downloadable app
 
 ## License
 

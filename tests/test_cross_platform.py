@@ -213,3 +213,294 @@ def test_big_library_stays_fast(tmp_path, monkeypatch):
         assert app.selected_track.id == table.tracks[0].id
     finally:
         main.close_app(app)
+
+
+def test_set_generation_runs_in_the_background(tmp_path, monkeypatch):
+    """Generating a set must not freeze the window, and Clear Library discards a set still being built."""
+    import time
+    tkinter = pytest.importorskip("tkinter")
+    import main
+    import mixmate.ui.app as app_module
+
+    db = Database(tmp_path / "ui.db")
+    for index in range(40):
+        db.add_track(Track(id=None, path=str(tmp_path / f"song{index}.mp3"), title=f"Song {index}",
+                           artist="A", album="", bpm=110.0 + index, key="A minor", camelot=f"{index % 12 + 1}A",
+                           duration=200.0, energy=0.3 + index / 80, analysis_version=ANALYSIS_VERSION, analyzed=True))
+    monkeypatch.setattr(app_module, "Database", lambda: db)
+    try:
+        app = app_module.MixMateApp()
+    except tkinter.TclError as error:
+        pytest.skip(f"no display: {error}")
+
+    slow_generate = app.setlist_generator.generate
+
+    def generate(*args, **kwargs):
+        time.sleep(1.0)                       # stand in for a big library
+        return slow_generate(*args, **kwargs)
+
+    monkeypatch.setattr(app.setlist_generator, "generate", generate)
+    try:
+        app.update()
+        started = time.perf_counter()
+        app.generate_setlist()
+        assert time.perf_counter() - started < 0.5             # returned at once; the work is on a thread
+        assert app.generate_button.cget("state") == "disabled"
+        _pump_until(app, lambda: app.set_context is not None, timeout=60)
+        assert len(app.generated_setlist) == 10
+        assert app.generate_button.cget("state") == "normal"
+
+        app.set_context = None
+        app.generate_setlist()
+        app._cancel_set_generation()                          # e.g. the library was cleared
+        time.sleep(1.5)
+        _pump_until(app, lambda: app.ui_queue.empty(), timeout=60)
+        app.update()
+        assert app.set_context is None                        # the stale set was dropped
+    finally:
+        main.close_app(app)
+
+
+def test_song_picker_searches_and_chooses():
+    """The song menus open a searchable list instead of one huge menu."""
+    tkinter = pytest.importorskip("tkinter")
+    import customtkinter as ctk
+    from mixmate.ui.app import THEMES
+    from mixmate.ui.song_picker import SongPicker
+
+    try:
+        root = ctk.CTk()
+    except tkinter.TclError as error:
+        pytest.skip(f"no display: {error}")
+    chosen = []
+    names = [f"Artist {index} - Song {index}" for index in range(5000)] + ["Röyksopp - Éclipse"]
+    try:
+        root.geometry("800x600")
+        picker = SongPicker(root, lambda: THEMES["Dark"], values=names, command=chosen.append)
+        picker.pack(pady=20)
+        root.update()
+        assert picker.cget("values") == names and picker.get() == names[0]
+
+        picker._clicked()                                   # open the list
+        root.update()
+        assert picker._popup.winfo_toplevel() is root       # a panel inside the window, not a new window
+        assert picker._popup.winfo_ismapped()
+        # Filter with the query directly: the test window takes keyboard focus, so stray
+        # keystrokes typed elsewhere meanwhile could land in the real search box.
+        picker._filter("song 4999")
+        assert picker._shown == ["Artist 4999 - Song 4999"]
+        picker._choose_highlighted()
+        assert chosen == ["Artist 4999 - Song 4999"] and picker.get() == chosen[0]
+        assert picker._popup is None                        # closed after choosing
+
+        picker._clicked()
+        picker._filter("royksopp eclipse")                 # accents and case ignored
+        picker._move(1)
+        picker._choose_highlighted()
+        assert chosen[-1] == "Röyksopp - Éclipse"
+
+        picker._clicked()
+        root.update()
+        root.event_generate("<Button-1>", x=700, y=550)     # a click elsewhere closes it
+        picker._on_any_click(type("Click", (), {"widget": root})())
+        assert picker._popup is None
+
+        picker.configure(values=["Only one"])
+        assert picker.cget("values") == ["Only one"]
+    finally:
+        root.destroy()
+
+
+def test_chart_text_is_drawn_by_tk_where_matplotlib_puts_it():
+    """Crisp chart text (for Retina Macs) lands where matplotlib would have drawn it."""
+    tkinter = pytest.importorskip("tkinter")
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+    from mixmate.ui.crisp_canvas import TEXT_TAG, CrispTextCanvas
+
+    try:
+        root = tkinter.Tk()
+    except tkinter.TclError as error:
+        pytest.skip(f"no display: {error}")
+    try:
+        figure = Figure(figsize=(6, 4), dpi=100)
+        ax = figure.add_subplot()
+        labels = [ax.set_title("Left title", loc="left"),
+                  ax.text(0.5, 0.5, "centred", transform=ax.transAxes, ha="center", va="center"),
+                  ax.text(0.9, 0.2, "right", transform=ax.transAxes, ha="right"),
+                  ax.set_ylabel("Rotated")]
+        canvas = CrispTextCanvas(figure, master=root, crisp=True)
+        widget = canvas.get_tk_widget()
+        widget.pack()
+        root.update()
+        canvas.draw()
+        root.update()
+        items = widget.find_withtag(TEXT_TAG)
+        assert {widget.itemcget(item, "text") for item in items} >= {"Left title", "centred", "right", "Rotated"}
+
+        renderer = canvas.get_renderer()
+        height = figure.bbox.height
+        for label in labels:
+            extent = label.get_window_extent(renderer)
+            item = next(i for i in items if widget.itemcget(i, "text") == label.get_text())
+            left, top, right, bottom = widget.bbox(item)
+            # Same centre as matplotlib's own layout, within a few pixels (fonts measure slightly differently).
+            assert abs((left + right) / 2 - (extent.x0 + extent.x1) / 2) < 6, label.get_text()
+            assert abs((top + bottom) / 2 - (height - (extent.y0 + extent.y1) / 2)) < 6, label.get_text()
+    finally:
+        root.destroy()
+
+
+def test_missing_files_are_found_and_matched(tmp_path):
+    """Songs whose files moved are found in the folder the user picks; ambiguous ones are left alone."""
+    from mixmate.library_files import find_missing, match_moved_files
+
+    present = tmp_path / "here.mp3"
+    present.write_bytes(b"x")
+    old_root = tmp_path / "old"
+    gone = [str(old_root / "House" / "a.mp3"), str(old_root / "Techno" / "b.mp3"),
+            str(old_root / "x" / "dupe.mp3"), str(old_root / "nowhere.mp3")]
+    assert find_missing([str(present), *gone]) == set(gone)
+
+    new_root = tmp_path / "new"
+    for relative in ("House/A.MP3", "Techno/b.mp3", "Other/b.mp3", "one/dupe.mp3", "two/dupe.mp3"):
+        (new_root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (new_root / relative).write_bytes(b"x")
+    matches = match_moved_files(gone, new_root)
+    assert matches[gone[0]] == str(new_root / "House" / "A.MP3")          # case-insensitive name
+    assert matches[gone[1]] == str(new_root / "Techno" / "b.mp3")         # same parent folder wins
+    assert gone[2] not in matches                                         # two equal candidates: no guess
+    assert gone[3] not in matches
+
+
+def test_database_relocates_songs(tmp_path):
+    db = Database(tmp_path / "library.db")
+    old, new = str(tmp_path / "old.mp3"), str(tmp_path / "new.mp3")
+    db.add_track(Track(id=None, path=old, title="T", artist="A", album="", bpm=120.0, key="A minor",
+                       camelot="8A", duration=60.0, energy=0.5))
+    assert db.relocate_tracks({old: new}) == 1
+    assert db.get_track_by_path(new).title == "T" and db.get_track_by_path(old) is None
+    db.close()
+
+
+def test_missing_songs_banner_locate_and_remove(tmp_path, monkeypatch):
+    """Deleting or moving a song's file shows the banner; Locate finds moved files; Remove drops the rest."""
+    import shutil
+    tkinter = pytest.importorskip("tkinter")
+    import main
+    import mixmate.ui.app as app_module
+
+    music = tmp_path / "music"
+    music.mkdir()
+    paths = [str(shutil.copy(sample_paths()[0], music / f"song{index}.mp3")) for index in range(3)]
+    db = Database(tmp_path / "ui.db")
+    for index, path in enumerate(paths):
+        db.add_track(Track(id=None, path=path, title=f"Song {index}", artist="A", album="", bpm=120.0,
+                           key="A minor", camelot="8A", duration=60.0, energy=0.5,
+                           analysis_version=ANALYSIS_VERSION, analyzed=True))
+    monkeypatch.setattr(app_module, "Database", lambda: db)
+    try:
+        app = app_module.MixMateApp()
+    except tkinter.TclError as error:
+        pytest.skip(f"no display: {error}")
+    try:
+        _pump_until(app, lambda: app._missing_checked is not None)
+        assert not app.missing_banner.winfo_ismapped() and app._missing_paths == set()
+
+        moved_dir = tmp_path / "moved"
+        moved_dir.mkdir()
+        shutil.move(paths[0], moved_dir / "song0.mp3")       # moved
+        Path(paths[1]).unlink()                               # deleted
+        app._check_missing_files(force=True)
+        _pump_until(app, lambda: len(app._missing_paths) == 2)
+        app.update()
+        assert app.missing_banner.winfo_ismapped()
+        assert app.library_table.missing == app._missing_paths
+
+        monkeypatch.setattr(app_module.filedialog, "askdirectory", lambda **kwargs: str(moved_dir))
+        app.locate_missing_files()
+        _pump_until(app, lambda: len(app._missing_paths) == 1)
+        assert db.get_track_by_path(str(moved_dir / "song0.mp3")) is not None
+
+        monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *args, **kwargs: True)
+        app.remove_missing_files()
+        _pump_until(app, lambda: not app._missing_paths)
+        app.update()
+        assert db.count_tracks() == 2 and not app.missing_banner.winfo_ismapped()
+    finally:
+        main.close_app(app)
+
+
+def test_library_multiselect_and_confirmed_delete(tmp_path, monkeypatch):
+    """Click / Cmd-click / Shift-click / select-all pick songs; Delete asks first and removes them all."""
+    tkinter = pytest.importorskip("tkinter")
+    import main
+    import mixmate.ui.app as app_module
+
+    db = Database(tmp_path / "ui.db")
+    for index in range(8):
+        db.add_track(Track(id=None, path=str(tmp_path / f"song{index}.mp3"), title=f"Song {index}",
+                           artist=f"Artist {index}", album="", bpm=120.0 + index, key="A minor", camelot="8A",
+                           duration=60.0, energy=0.5, analysis_version=ANALYSIS_VERSION, analyzed=True))
+    monkeypatch.setattr(app_module, "Database", lambda: db)
+    try:
+        app = app_module.MixMateApp()
+    except tkinter.TclError as error:
+        pytest.skip(f"no display: {error}")
+    try:
+        app.update()
+        table = app.library_table
+        row = table._px(40)
+
+        def click(index, mode="select"):
+            table._on_click(type("Click", (), {"y": int((index + 0.5) * row)})(), mode)
+
+        def titles():
+            return [track.title for track in table.selected_tracks()]
+
+        click(1)
+        assert titles() == ["Song 1"] and app.selected_track.title == "Song 1"
+        click(4, "range")                                   # Shift-click: rows 1..4
+        assert titles() == ["Song 1", "Song 2", "Song 3", "Song 4"]
+        assert app.detail_title.cget("text") == "4 songs selected"
+        click(2, "toggle")                                  # Cmd/Ctrl-click removes one
+        assert titles() == ["Song 1", "Song 3", "Song 4"]
+        click(6, "toggle")                                  # ...and adds one
+        assert titles() == ["Song 1", "Song 3", "Song 4", "Song 6"]
+
+        answers = []
+        monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *args, **kwargs: answers.append(args) or False)
+        app.delete_selected()                               # "No": nothing is removed
+        assert db.count_tracks() == 8 and "4 songs" in answers[0][1]
+
+        monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *args, **kwargs: True)
+        app.delete_selected()
+        app.update()
+        assert db.count_tracks() == 4
+        assert [track.title for track in db.get_all_tracks()] == ["Song 0", "Song 2", "Song 5", "Song 7"]
+        assert table.selected_tracks() == [] and app.detail_title.cget("text") == "No track selected"
+
+        table.select_all()
+        assert len(table.selected_tracks()) == 4
+    finally:
+        main.close_app(app)
+
+
+def test_app_icon_files_exist_in_every_format():
+    from PIL import Image
+    assets = Path(__file__).resolve().parent.parent / "mixmate" / "assets"
+    assert Image.open(assets / "icon.png").size == (1024, 1024)
+    assert Image.open(assets / "icon_256.png").size == (256, 256)
+    assert {(16, 16), (32, 32), (256, 256)} <= set(Image.open(assets / "icon.ico").info["sizes"])
+    assert Image.open(assets / "icon.icns").size == (1024, 1024)
+
+
+def test_samples_saved_by_a_moved_app_are_repointed(tmp_path):
+    """Samples saved while the app ran from elsewhere (e.g. the disk image) point at this copy's files."""
+    from mixmate.samples import moved_sample_paths
+    name = Path(sample_paths()[0]).name
+    old = str(tmp_path / "Volumes" / "MixMate" / "MixMate.app" / "samples" / name)
+    user_song = str(tmp_path / "Music" / name)                   # same name, but not in a samples folder
+    moves = moved_sample_paths([old, user_song, sample_paths()[1]])
+    assert moves == {old: sample_paths()[0]}
+    assert is_sample(moves[old])

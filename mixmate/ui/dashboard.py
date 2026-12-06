@@ -24,6 +24,7 @@ try:
     from matplotlib.colors import LinearSegmentedColormap, to_rgb
     from matplotlib.figure import Figure
     from matplotlib.patches import Rectangle
+    from mixmate.ui.crisp_canvas import CrispTextCanvas, tooltip_box
 except Exception:          # matplotlib missing: the dashboard still shows numbers and insights
     FigureCanvasTkAgg = None
 
@@ -158,7 +159,8 @@ class DashboardPage:
         self.canvas = None
         if FigureCanvasTkAgg is not None:
             self.figure = Figure(figsize=(8, CHART_HEIGHT / 100), dpi=100)
-            self.canvas = FigureCanvasTkAgg(self.figure, master=self.chart_card)
+            # Draws the chart text with Tk so it stays sharp on Retina Macs (see crisp_canvas).
+            self.canvas = CrispTextCanvas(self.figure, master=self.chart_card)
             widget = self.canvas.get_tk_widget()
             widget.configure(height=CHART_HEIGHT, highlightthickness=0, borderwidth=0)
             widget.grid(row=0, column=0, sticky="ew", padx=10, pady=10)
@@ -166,6 +168,10 @@ class DashboardPage:
             self.canvas.mpl_connect("button_press_event", self._on_click)
             self.canvas.mpl_connect("figure_leave_event", lambda event: self._clear_hover())
             self.canvas.mpl_connect("resize_event", lambda event: self._layout_figure())
+            # Tk also sends <Configure> when the page merely scrolls (same size). Matplotlib
+            # redraws the whole figure on every one, which flickers, so only pass on real resizes.
+            self._canvas_size = None
+            widget.bind("<Configure>", self._on_canvas_configure)     # replaces matplotlib's own binding
         self.empty_frame = ctk.CTkFrame(self.chart_card, fg_color="transparent")
         self.empty_title = ctk.CTkLabel(self.empty_frame, text="", font=(FONT, 18, "bold"), text_color="#f4f7f5")
         self.empty_title.pack(pady=(60, 6))
@@ -193,6 +199,8 @@ class DashboardPage:
         self.insight_body = ctk.CTkFrame(self.insight_card, fg_color="transparent")
         self.insight_body.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 12))
         self.insight_body.grid_columnconfigure(0, weight=1)
+        self._insight_wrap = None
+        self.insight_body.bind("<Configure>", self._rewrap_insights, add="+")
 
         self.outlier_card = ctk.CTkFrame(lower, fg_color="#171a1d", corner_radius=12)
         self.outlier_card.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
@@ -395,6 +403,7 @@ class DashboardPage:
         fig = self.figure
         fig.clear()
         fig.set_facecolor(colors["panel"])
+        self.canvas.background = colors["panel"]
         self._hit_areas, self._click_areas = [], []
         self._hover_key = None
         grid = fig.add_gridspec(2, 2, hspace=0.62, wspace=0.22)
@@ -408,9 +417,12 @@ class DashboardPage:
         self._draw_energy(stats, colors)
         self._draw_keys(stats, colors)
         self._draw_scatter(stats, colors)
+        # With crisp text the box is drawn by the canvas in Tk, so it covers the (Tk) labels under it.
+        box = None if tooltip_box(self.canvas) else dict(boxstyle="round,pad=0.45", fc=colors["panel_alt"],
+                                                         ec=colors["border"], lw=0.8)
         self.tooltip = fig.text(0, 0, "", fontsize=9, family=FONT, color=colors["text"], zorder=10, visible=False,
-                                va="bottom", ha="left",
-                                bbox=dict(boxstyle="round,pad=0.45", fc=colors["panel_alt"], ec=colors["border"], lw=0.8))
+                                va="bottom", ha="left", bbox=box)
+        self.canvas.boxed = {id(self.tooltip): (colors["panel_alt"], colors["border"])}
         self._layout_figure()
 
     def _layout_figure(self) -> None:
@@ -739,11 +751,22 @@ class DashboardPage:
             label = ctk.CTkLabel(self.insight_body, text=text, font=(FONT, 12), text_color=colors["text"],
                                  anchor="w", justify="left", wraplength=width)
             label.grid(row=row * 2 + 1, column=0, sticky="ew")
-        self.insight_body.bind("<Configure>", self._rewrap_insights, add="+")
+        self._insight_wrap = width
+
+    def _on_canvas_configure(self, event) -> None:
+        """Resize the charts only when the chart area's size really changed (not on scrolling)."""
+        size = (event.width, event.height)
+        if size == self._canvas_size:
+            return
+        self._canvas_size = size
+        self.canvas.resize(event)
 
     def _rewrap_insights(self, event=None) -> None:
         """Re-wrap the insight sentences to the card's current width (runs whenever the card is resized)."""
         width = max(220, int(logical_px(self, self.insight_body.winfo_width())) - 4)
+        if width == self._insight_wrap:
+            return                      # unchanged (e.g. the page only scrolled)
+        self._insight_wrap = width
         for widget in self.insight_body.winfo_children():
             if int(widget.grid_info().get("row", 0)) % 2 == 1:
                 widget.configure(wraplength=width)

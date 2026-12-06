@@ -20,6 +20,9 @@ jobs:
             name: macOS-arm64
           - os: macos-15-intel         # Intel Macs (x86_64)
             name: macOS-intel
+            # numba 0.62 / llvmlite 0.45 are the last versions published ready-built for
+            # Intel Macs; newer ones would have to be compiled from source, which fails.
+            pins: '"numba==0.62.1" "llvmlite==0.45.1"'
           - os: windows-latest
             name: Windows
     runs-on: ${{ matrix.os }}
@@ -29,7 +32,10 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements.txt "pyinstaller>=6.10"
+      - name: Install dependencies
+        shell: bash
+        # --only-binary: use ready-built packages only, never try to compile one.
+        run: pip install --only-binary=:all: -r requirements.txt "pyinstaller>=6.10" ${{ matrix.pins }}
       - name: Check the tag matches the app version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash

@@ -25,10 +25,10 @@ Five original sample songs load on first launch so you can try everything right 
 
 Get the latest version from the [**Releases page**](https://github.com/ReDragon201/mixmate/releases/latest). You don't need Python.
 
-- **Mac (Apple silicon, M1 or newer):** download the `.dmg`, open it, and drag **MixMate** onto **Applications**. MixMate isn't signed with a paid Apple developer account, so the first time macOS says it can't check the app. Click **Done**, open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only need to do this once.
+- **Mac:** download `macOS-arm64.dmg` for Apple silicon (M1 or newer) or `macOS-x86_64.dmg` for an Intel Mac (Apple menu → **About This Mac** shows which you have). Open it, and drag **MixMate** onto **Applications**. MixMate isn't signed with a paid Apple developer account, so the first time macOS says it can't check the app. Click **Done**, open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only need to do this once.
 - **Windows 10 / 11:** download the `.zip`, unzip it, and run **MixMate.exe** inside the **MixMate** folder. If Windows shows "Windows protected your PC", click **More info → Run anyway**. Keep MixMate.exe inside its folder.
 
-On Intel Macs and Linux, run MixMate from source (below).
+On Linux, run MixMate from source (below).
 
 ## Running from source
 

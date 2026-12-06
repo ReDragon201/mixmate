@@ -1,8 +1,8 @@
 name: release
 
-# Builds the downloadable app for macOS and Windows.
+# Builds the downloadable app for macOS (Apple Silicon and Intel) and Windows.
 # - Push a tag like v1.0.0 (matching mixmate/__init__.py's __version__): builds both and
-#   publishes a GitHub release with the .dmg and .zip attached.
+#   publishes a GitHub release with the .dmg files and .zip attached.
 # - Or run it by hand (Actions tab → release → Run workflow): builds both and keeps the
 #   files as downloadable workflow artifacts, without publishing anything.
 on:
@@ -15,7 +15,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]     # macos-latest is Apple Silicon (arm64)
+        include:
+          - os: macos-latest           # Apple Silicon (arm64)
+            name: macOS-arm64
+          - os: macos-15-intel         # Intel Macs (x86_64)
+            name: macOS-intel
+          - os: windows-latest
+            name: Windows
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +42,7 @@ jobs:
         run: python packaging/build.py
       - uses: actions/upload-artifact@v4
         with:
-          name: MixMate-${{ runner.os }}
+          name: MixMate-${{ matrix.name }}
           path: dist/release/*
           if-no-files-found: error
 

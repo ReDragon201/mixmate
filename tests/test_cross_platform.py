@@ -344,8 +344,13 @@ def test_chart_text_is_drawn_by_tk_where_matplotlib_puts_it():
             extent = label.get_window_extent(renderer)
             item = next(i for i in items if widget.itemcget(i, "text") == label.get_text())
             left, top, right, bottom = widget.bbox(item)
-            # Same centre as matplotlib's own layout, within a few pixels (fonts measure slightly differently).
-            assert abs((left + right) / 2 - (extent.x0 + extent.x1) / 2) < 6, label.get_text()
+            # Anchored where matplotlib's own layout puts it, within a few pixels. Compare the edge the
+            # text is aligned to, not its width: where the chart font isn't installed (Windows), Tk
+            # draws a narrower stand-in font, so a left-aligned title ends earlier but starts in place.
+            align = label.get_horizontalalignment() if label.get_rotation() == 0 else "center"
+            tk_x = {"left": left, "right": right}.get(align, (left + right) / 2)
+            mpl_x = {"left": extent.x0, "right": extent.x1}.get(align, (extent.x0 + extent.x1) / 2)
+            assert abs(tk_x - mpl_x) < 6, label.get_text()
             assert abs((top + bottom) / 2 - (height - (extent.y0 + extent.y1) / 2)) < 6, label.get_text()
     finally:
         root.destroy()

@@ -406,6 +406,9 @@ def test_missing_songs_banner_locate_and_remove(tmp_path, monkeypatch):
     try:
         _pump_until(app, lambda: app._missing_checked is not None)
         assert not app.missing_banner.winfo_ismapped() and app._missing_paths == set()
+        # The Transition Analyzer starts analysing the first songs' structure, which keeps
+        # their files open; Windows won't move or delete an open file, so let it finish.
+        _pump_until(app, lambda: not app._structure_pending)
 
         moved_dir = tmp_path / "moved"
         moved_dir.mkdir()
